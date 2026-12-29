@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Trace Run</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<style>
+html,body{margin:0;height:100%;font:16px -apple-system,system-ui,sans-serif}
+body{display:flex;flex-direction:column}
+header{padding:calc(env(safe-area-inset-top) + 8px) 14px 8px;display:flex;justify-content:space-between;align-items:baseline}
+#dist{font-size:32px;font-weight:700}
+#msg{font-size:13px;color:#555;text-align:right;max-width:55%}
+#map{flex:1;min-height:0}
+#map.draw{cursor:crosshair;touch-action:none}
+nav{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;padding:8px 8px calc(env(safe-area-inset-bottom) + 8px)}
+button,select{font:inherit;padding:11px 4px;border:1px solid #bbb;border-radius:10px;background:#fff;color:#111}
+button.on{background:#111;color:#fff}
+#saved{grid-column:span 3}
+</style>
+</head>
+<body>
+<header><div id="dist">0.00 mi</div><div id="msg">Zoom to your streets, then tap Draw</div></header>
+<div id="map"></div>
+<nav>
+<button id="draw">Draw</button><button id="undo">Undo</button><button id="clear">Clear</button><button id="here">Locate</button>
+<button id="snap" class="on">Snap on</button><button id="save">Save</button><button id="del">Delete</button><button id="back">Retrace</button>
+<select id="saved"></select><button id="find">Search</button>
+</nav>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const map = L.map('map', {zoomControl:false}).setView([33.196, -80.013], 15);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'&copy; OpenStreetMap contributors. Matching: Valhalla/FOSSGIS'}).addTo(map);
+const layer = L.layerGroup().addTo(map);
+let segs = [], drawing = false, snap = true, busy = false, stroke = null, preview = null, pid = null;
+
+const get = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const put = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } };
+const say = t => $('msg').textContent = t;
+const length = pts => pts.reduce((s, p, i) => i ? s + map.distance(pts[i-1], p) : 0, 0);
+
+function render() {
+  layer.clearLayers();
+  segs.forEach(s => L.polyline(s.pts, {color: s.snapped ? '#e8410a' : '#7a2fd0', weight:5, opacity:.85}).addTo(layer));
+  if (segs.length) {
+    const end = segs[segs.length-1].pts.slice(-1)[0];
+    L.circleMarker(segs[0].pts[0], {radius:7, color:'#fff', fillColor:'#168a3a', fillOpacity:1}).addTo(layer);
+    L.circleMarker(end, {radius:6, color:'#fff', fillColor:'#c00', fillOpacity:1}).addTo(layer);
+  }
+  $('dist').textContent = (segs.reduce((s, x) => s + length(x.pts), 0) / 1609.344).toFixed(2) + ' mi';
+  put('trace-current', segs);
+}
+
+// Evenly spaced points, so the matcher follows the whole trace and not just its corners
+function resample(pts, step = 12) {
+  const out = [pts[0]];
+  let carry = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const a = L.latLng(pts[i-1]), b = L.latLng(pts[i]), d = map.distance(a, b);
+    let at = step - carry;
+    for (; at <= d; at += step) out.push([a.lat + (b.lat-a.lat)*at/d, a.lng + (b.lng-a.lng)*at/d]);
+    carry = d - (at - step);
+  }
+  const last = pts[pts.length-1];
+  if (map.distance(out[out.length-1], last) > 1) out.push(last);
+  return out;
+}
+
+function decode(str) { // Valhalla polyline, 6 decimal places
+  let i = 0, lat = 0, lng = 0; const out = [];
+  const next = () => { let r = 0, s = 0, b; do { b = str.charCodeAt(i++) - 63; r |= (b & 31) << s; s += 5; } while (b >= 32); return r & 1 ? ~(r >> 1) : r >> 1; };
+  while (i < str.length) { lat += next(); lng += next(); out.push([lat/1e6, lng/1e6]); }
+  return out;
+}
+
+async function match(pts) {
+  const shape = pts.map((p, i) => ({lat:p[0], lon:p[1], type: i === 0 || i === pts.length-1 ? 'break' : 'via'}));
+  const res = await fetch('https://valhalla1.openstreetmap.de/trace_route', {
+    method:'POST', signal: AbortSignal.timeout(20000),
+    body: JSON.stringify({shape, costing:'pedestrian', shape_match:'map_snap', trace_options:{search_radius:25}})
+  });
+  if (!res.ok) throw new Error('matching service said ' + res.status);
+  const data = await res.json();
+  return data.trip.legs.flatMap(l => decode(l.shape));
+}
+
+async function addStroke(raw) {
+  const prev = segs.length ? segs[segs.length-1].pts.slice(-1)[0] : null;
+  // Join to the previous stroke so there is no gap between them
+  const pts = resample(prev ? [prev, ...raw] : raw);
+  if (pts.length < 2) return;
+  let seg = {pts, snapped:false}, note = 'Added exactly as drawn';
+  if (snap) {
+    busy = true; say('Matching to streets…');
+    try {
+      const m = await match(pts), ratio = length(m) / length(pts);
+      if (m.length > 1 && ratio > .75 && ratio < 1.25) { seg = {pts:m, snapped:true}; note = 'Snapped. Check it follows your line'; }
+      else note = 'Match strayed, so kept your line (purple)';
+    } catch (e) { note = 'Could not snap, so kept your line (purple)'; console.warn(e); }
+    busy = false;
+  }
+  segs.push(seg); render(); say(note);
+}
+
+function setDraw(on) {
+  drawing = on;
+  $('draw').classList.toggle('on', on);
+  $('draw').textContent = on ? 'Move map' : 'Draw';
+  $('map').classList.toggle('draw', on);
+  ['dragging','touchZoom','doubleClickZoom','boxZoom','scrollWheelZoom'].forEach(h => map[h][on ? 'disable' : 'enable']());
+  say(on ? 'Run your finger along your route' : 'Move and zoom, then tap Draw');
+}
+
+const el = $('map');
+const at = e => { const p = map.mouseEventToLatLng(e); return [p.lat, p.lng]; };
+el.addEventListener('pointerdown', e => {
+  if (!drawing || busy || pid !== null || e.target.closest('.leaflet-control')) return;
+  pid = e.pointerId; el.setPointerCapture(pid);
+  stroke = [at(e)]; preview = L.polyline(stroke, {color:'#1565ff', weight:4, dashArray:'6 6'}).addTo(map);
+});
+el.addEventListener('pointermove', e => { if (e.pointerId === pid) { stroke.push(at(e)); preview.addLatLng(stroke[stroke.length-1]); } });
+const finish = e => {
+  if (e.pointerId !== pid) return;
+  pid = null; preview.remove();
+  if (e.type === 'pointerup' && length(stroke) > 10) addStroke(stroke);
+};
+el.addEventListener('pointerup', finish);
+el.addEventListener('pointercancel', finish);
+
+$('draw').onclick = () => setDraw(!drawing);
+$('undo').onclick = () => { if (!busy) { segs.pop(); render(); } };
+$('clear').onclick = () => { if (!busy) { segs = []; render(); } };
+$('snap').onclick = () => { snap = !snap; $('snap').classList.toggle('on', snap); $('snap').textContent = snap ? 'Snap on' : 'Snap off'; };
+$('back').onclick = () => { // out-and-back
+  if (busy || !segs.length) return;
+  segs.push({pts: segs.flatMap(s => s.pts).reverse(), snapped: segs.every(s => s.snapped)}); render();
+};
+$('here').onclick = () => { say('Finding you…'); map.locate({setView:true, maxZoom:16, enableHighAccuracy:true}); };
+map.on('locationfound', () => say('Tap Draw when ready'));
+map.on('locationerror', () => say('Location unavailable. Use Search'));
+$('find').onclick = async () => {
+  const q = prompt('Address or place');
+  if (!q) return;
+  try {
+    const r = await (await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&q=' + encodeURIComponent(q))).json();
+    if (r.length) map.setView([+r[0].lat, +r[0].lon], 16); else say('No match for that search');
+  } catch { say('Search failed'); }
+};
+
+function list() {
+  const s = $('saved'); s.innerHTML = '';
+  s.add(new Option('Saved runs', ''));
+  get('trace-saved', []).forEach((r, i) => s.add(new Option(r.name, i)));
+}
+$('save').onclick = () => {
+  if (!segs.length) return say('Draw a route first');
+  const name = prompt('Name this run', 'Neighborhood loop');
+  if (!name) return;
+  const ok = put('trace-saved', [...get('trace-saved', []), {name: name + ' · ' + $('dist').textContent, segs}]);
+  list(); say(ok ? 'Saved on this device' : 'This browser would not save it');
+};
+$('saved').onchange = e => {
+  const r = get('trace-saved', [])[e.target.value];
+  if (r && !busy) { segs = structuredClone(r.segs); render(); map.fitBounds(L.featureGroup(layer.getLayers()).getBounds()); }
+};
+$('del').onclick = () => {
+  const i = $('saved').value;
+  if (i === '') return say('Pick a saved run first');
+  if (!confirm('Delete this saved run?')) return;
+  const all = get('trace-saved', []); all.splice(+i, 1); put('trace-saved', all); list();
+};
+
+list();
+segs = get('trace-current', []); render();
+if (segs.length) map.fitBounds(L.featureGroup(layer.getLayers()).getBounds());
+</script>
+</body>
+</html>
